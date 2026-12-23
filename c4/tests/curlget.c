@@ -24,12 +24,23 @@ struct job {
   CURL *h;
   unsigned long crc, len;
   char small[200];
+  unsigned suite;                 /* the TLS cipher suite, read while connected */
   char err[CURL_ERROR_SIZE];
 };
 
 static size_t body(char *p, size_t size, size_t n, void *ctx) {
   struct job *j = ctx;
   size_t k = size * n;
+  if (!j->suite) {
+    /* while the connection is there: a server that closes it after the
+       answer leaves none to ask once the transfer is done */
+    struct curl_tlssessioninfo *ti = 0;
+    if (curl_easy_getinfo(j->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
+      br_ssl_session_parameters p;
+      br_ssl_engine_get_session_parameters(&((br_ssl_client_context *)ti->internals)->eng, &p);
+      j->suite = p.cipher_suite;
+    }
+  }
   j->crc = crc32(j->crc, (const unsigned char *)p, (uInt)k);
   if (j->len + k < sizeof j->small) memcpy(j->small + j->len, p, k);
   j->len += k;
@@ -59,7 +70,6 @@ static void setup(struct job *j) {
 /* the job's lines; its exit status */
 static int report(struct job *j, CURLcode r) {
   long code = 0;
-  struct curl_tlssessioninfo *ti = 0;
   printf("%08lx %lu\n", j->crc, j->len);
   if (j->len < sizeof j->small) {
     j->small[j->len] = 0;
@@ -71,11 +81,7 @@ static int report(struct job *j, CURLcode r) {
   }
   curl_easy_getinfo(j->h, CURLINFO_RESPONSE_CODE, &code);
   printf("curlget: %s: HTTP %ld", j->url, code);
-  if (curl_easy_getinfo(j->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
-    br_ssl_session_parameters p;
-    br_ssl_engine_get_session_parameters(&((br_ssl_client_context *)ti->internals)->eng, &p);
-    printf(", suite 0x%04x", (unsigned)p.cipher_suite);
-  }
+  if (j->suite) printf(", suite 0x%04x", j->suite);
   printf("\n");
   return code >= 400 ? 2 : 0;
 }
