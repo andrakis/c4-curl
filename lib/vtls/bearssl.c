@@ -26,6 +26,10 @@
 #ifdef USE_BEARSSL
 
 #include <bearssl.h>
+#ifdef USE_C4IX_LIBTLS
+#include <tls.h>          /* C4IX's libtls sets the client up (c4/README.md) */
+#include <sys/random.h>
+#endif
 
 #include "bearssl.h"
 #include "cipher_suite.h"
@@ -60,6 +64,10 @@ struct bearssl_ssl_backend_data {
   br_x509_trust_anchor *anchors;
   size_t anchors_len;
   const char *protocols[ALPN_ENTRIES_MAX];
+#ifdef USE_C4IX_LIBTLS
+  struct tls_c4_x509 *c4x;        /* libtls's X.509 engine */
+  struct tls_config *c4cfg;       /* roots of this connection's own, or 0 */
+#endif
   /* SSL client context is active */
   bool active;
   /* size of pending write, yet to be flushed */
@@ -530,6 +538,66 @@ static CURLcode bearssl_set_selected_ciphers(struct Curl_easy *data,
   return CURLE_OK;
 }
 
+#ifdef USE_C4IX_LIBTLS
+/* libtls's setup of the client, in place of br_ssl_client_init_full, this
+   file's X.509 engine and its decoding of every root of the CA file at
+   each connection: C4IX's accelerated primitives, roots decoded when a
+   certificate names one, and libtls's checks (c4/README.md). The default
+   roots' config is kept for the process; other roots have a config of
+   their connection's own. */
+static struct tls_config *c4ix_default_cfg;
+
+static CURLcode c4ix_setup(struct Curl_easy *data,
+                           struct bearssl_ssl_backend_data *backend,
+                           const struct curl_blob *blob, const char *cafile,
+                           bool verifypeer, bool verifyhost)
+{
+  struct tls_config *cfg;
+  int flags = 0;
+
+  if(!verifypeer)
+    flags |= TLS_C4_NOVERIFYCERT;
+  if(!verifyhost)
+    flags |= TLS_C4_NOVERIFYNAME;
+  if(blob || (cafile && strcmp(cafile, TLS_CA_CERT_FILE))) {
+    int r;
+    cfg = tls_config_new();
+    if(!cfg)
+      return CURLE_OUT_OF_MEMORY;
+    backend->c4cfg = cfg;
+    if(blob)
+      r = tls_config_set_ca_mem(cfg, (const unsigned char *)blob->data,
+                                blob->len);
+    else
+      r = tls_config_set_ca_file(cfg, cafile);
+    if(r < 0) {
+      failf(data, "error setting certificate verify locations."
+            " CAfile: %s", cafile ? cafile : "(blob)");
+      return CURLE_SSL_CACERT_BADFILE;
+    }
+  }
+  else {
+    if(!c4ix_default_cfg)
+      c4ix_default_cfg = tls_config_new();
+    if(!c4ix_default_cfg)
+      return CURLE_OUT_OF_MEMORY;
+    cfg = c4ix_default_cfg;
+  }
+  if(!backend->c4x) {
+    backend->c4x = calloc(1, tls_c4_x509_size());
+    if(!backend->c4x)
+      return CURLE_OUT_OF_MEMORY;
+  }
+  if(tls_c4_client_setup(&backend->ctx, backend->c4x, cfg, flags,
+                         backend->buf, sizeof(backend->buf)) < 0) {
+    const char *e = tls_config_error(cfg);
+    failf(data, "BearSSL: %s", e ? e : "the client could not be set up");
+    return CURLE_SSL_CACERT_BADFILE;
+  }
+  return CURLE_OK;
+}
+#endif
+
 static CURLcode bearssl_connect_step1(struct Curl_cfilter *cf,
                                       struct Curl_easy *data)
 {
@@ -551,6 +619,12 @@ static CURLcode bearssl_connect_step1(struct Curl_cfilter *cf,
   DEBUGASSERT(backend);
   CURL_TRC_CF(data, cf, "connect_step1");
 
+#ifdef USE_C4IX_LIBTLS
+  ret = c4ix_setup(data, backend, ca_info_blob, ssl_cafile, verifypeer,
+                   verifyhost);
+  if(ret != CURLE_OK)
+    return ret;
+#else
   if(verifypeer) {
     if(ca_info_blob) {
       struct cafile_source source;
@@ -585,13 +659,23 @@ static CURLcode bearssl_connect_step1(struct Curl_cfilter *cf,
   /* initialize SSL context */
   br_ssl_client_init_full(&backend->ctx, &backend->x509.minimal,
                           backend->anchors, backend->anchors_len);
+#endif
 
   ret = bearssl_set_ssl_version_min_max(data, &backend->ctx.eng, conn_config);
   if(ret != CURLE_OK)
     return ret;
 
+#ifdef USE_C4IX_LIBTLS
+  /* libtls speaks TLS 1.2 alone */
+  if(backend->ctx.eng.version_max < BR_TLS12) {
+    failf(data, "BearSSL: C4IX's TLS is TLS 1.2 only");
+    return CURLE_SSL_CONNECT_ERROR;
+  }
+  br_ssl_engine_set_versions(&backend->ctx.eng, BR_TLS12, BR_TLS12);
+#else
   br_ssl_engine_set_buffer(&backend->ctx.eng, backend->buf,
                            sizeof(backend->buf), 1);
+#endif
 
   if(conn_config->cipher_list) {
     /* Override the ciphers as specified. For the default cipher list see the
@@ -603,11 +687,13 @@ static CURLcode bearssl_connect_step1(struct Curl_cfilter *cf,
       return ret;
   }
 
+#ifndef USE_C4IX_LIBTLS
   /* initialize X.509 context */
   backend->x509.vtable = &x509_vtable;
   backend->x509.verifypeer = verifypeer;
   backend->x509.verifyhost = verifyhost;
   br_ssl_engine_set_x509(&backend->ctx.eng, &backend->x509.vtable);
+#endif
 
   if(ssl_config->primary.cache_session) {
     struct Curl_ssl_session *sc_session = NULL;
@@ -669,6 +755,9 @@ static CURLcode bearssl_connect_step1(struct Curl_cfilter *cf,
 
   if(!br_ssl_client_reset(&backend->ctx, hostname, session_set))
     return CURLE_FAILED_INIT;
+#ifdef USE_C4IX_LIBTLS
+  tls_c4_client_started(&backend->ctx);
+#endif
   backend->active = TRUE;
 
   connssl->connecting_state = ssl_connect_2;
@@ -697,6 +786,13 @@ static CURLcode bearssl_run_until(struct Curl_cfilter *cf,
     state = br_ssl_engine_current_state(&backend->ctx.eng);
     if(state & BR_SSL_CLOSED) {
       err = br_ssl_engine_last_error(&backend->ctx.eng);
+#ifdef USE_C4IX_LIBTLS
+      if(backend->c4x && tls_c4_refusal(backend->c4x, err)) {
+        failf(data, "SSL: certificate refused: %s",
+              tls_c4_refusal(backend->c4x, err));
+        return CURLE_PEER_FAILED_VERIFICATION;
+      }
+#endif
       switch(err) {
       case BR_ERR_OK:
         /* TLS close notify */
@@ -975,6 +1071,12 @@ static bool bearssl_data_pending(struct Curl_cfilter *cf,
 static CURLcode bearssl_random(struct Curl_easy *data UNUSED_PARAM,
                                unsigned char *entropy, size_t length)
 {
+#ifdef USE_C4IX_LIBTLS
+  /* C4IX's kernel's, as libtls's */
+  if(getrandom(entropy, length, 0) != (ssize_t)length)
+    return CURLE_FAILED_INIT;
+  return CURLE_OK;
+#else
   static br_hmac_drbg_context ctx;
   static bool seeded = FALSE;
 
@@ -990,6 +1092,7 @@ static CURLcode bearssl_random(struct Curl_easy *data UNUSED_PARAM,
   br_hmac_drbg_generate(&ctx, entropy, length);
 
   return CURLE_OK;
+#endif
 }
 
 static void *bearssl_get_internals(struct ssl_connect_data *connssl,
@@ -1049,6 +1152,16 @@ static void bearssl_close(struct Curl_cfilter *cf, struct Curl_easy *data)
   DEBUGASSERT(backend);
 
   backend->active = FALSE;
+#ifdef USE_C4IX_LIBTLS
+  if(backend->c4x) {
+    tls_c4_x509_free(backend->c4x);
+    Curl_safefree(backend->c4x);
+  }
+  if(backend->c4cfg) {
+    tls_config_free(backend->c4cfg);
+    backend->c4cfg = NULL;
+  }
+#endif
   if(backend->anchors) {
     for(i = 0; i < backend->anchors_len; ++i)
       free(backend->anchors[i].dn.data);
