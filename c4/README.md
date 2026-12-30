@@ -38,11 +38,22 @@ The port's own files:
 | path | what it is |
 |---|---|
 | `lib/curl_config.h` | by hand, for C4IX's libc at both word sizes (`__c4_word__`), in place of `./configure`'s |
-| `c4.mk` | c4's rules: libcurl's units by c4lc for 32 and 64 bits (`.curl/32`, `.curl/64`); `CURL_CFLAGS` for what uses it |
+| `c4.mk` | c4's rules: libcurl's units by c4lc for 32 and 64 bits (`.curl/32`, `.curl/64`), and LP64 (`.curl/lp64`); `CURL_CFLAGS` for what uses it |
 | `c4-images.sh` | its part of c4's image builds: the library kept beside libc |
 | `c4/units.txt` | the units: every `.c` under `lib/`, each compiled to nothing where `curl_config.h` turns it off |
 | `c4/needs.txt` | zlib |
 | `c4/tests/curlget.c` | the test program: one or more URLs, easy or multi, each body's CRC-32 |
+
+At 64 bits libcurl is built twice: as the 64-bit system's programs are
+(ILP64, `int` the 8-byte word) in `.curl/64`, and with c4lc's `-mlp64`
+(LP64: a 4-byte `int`, `long` and pointers 8, as x86-64 Linux; c4's
+plan-lp64 L8d) in `.curl/lp64`, for LP64 programs, which link it with
+ports/zlib's `.zlib/lp64/libz.c4l` and C4IX's LP64 libc
+(`/lib/lp64/libc.c4s`). The 64-bit disk's build keeps it in `lib/lp64`
+beside libc's LP64 copy. `curl_config.h` is the same file for all three:
+`SIZEOF_INT` is 4 and `SIZEOF_LONG` the word's (`__c4_word__`), which is
+what LP64 has; under ILP64 c4lc's `int` is 8 bytes, which curl's code
+does not depend on. Its sources needed nothing for LP64.
 
 curl's build passes `-D __STDC__=1`: c4lc defines no `__STDC__`, and
 `system.h` and `curl.h` choose their macros by it.
@@ -50,4 +61,6 @@ curl's build passes `-D __STDC__=1`: c4lc defines no `__STDC__`, and
 Its test is in c4's `make test-tls`: where `ports/curl` is here, curlget
 goes on both machines' disks, linked with `libcurl.c4l`, `libz.c4l`,
 libtls and BearSSL, and fetches from the test's servers what `fetch`
-does, plus gzip and deflate bodies, a POST and three URLs at once.
+does, plus gzip and deflate bodies, a POST and three URLs at once. With
+`make test-tls PORTS_LP64=1` the 64-bit machine's curlget is LP64, linked
+with the LP64 copies.
